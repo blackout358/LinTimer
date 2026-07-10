@@ -3373,6 +3373,7 @@ dependencies = [
  "evdev 0.13.2",
  "livesplit-core",
  "nix 0.31.3",
+ "parking_lot",
  "rfd",
  "serde",
  "serde_json",

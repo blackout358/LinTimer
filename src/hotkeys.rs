@@ -130,7 +130,7 @@ pub fn spawn_evdev_hotkey_thread(timer: SharedTimer, keys: Arc<GlobalHotkeys>) {
 
                                         // Execute timer actions
                                         if pressed_code == keys.split.load(Ordering::Relaxed) {
-                                            let mut t = timer.write().unwrap();
+                                            let mut t = timer.write();
                                             if t.current_phase() == TimerPhase::NotRunning {
                                                 t.start();
                                             } else {
@@ -138,13 +138,13 @@ pub fn spawn_evdev_hotkey_thread(timer: SharedTimer, keys: Arc<GlobalHotkeys>) {
                                             }
                                         } else if pressed_code == keys.skip.load(Ordering::Relaxed)
                                         {
-                                            timer.write().unwrap().skip_split();
+                                            timer.write().skip_split();
                                         } else if pressed_code == keys.reset.load(Ordering::Relaxed)
                                         {
-                                            timer.write().unwrap().reset(true);
+                                            timer.write().reset(true);
                                         } else if pressed_code == keys.pause.load(Ordering::Relaxed)
                                         {
-                                            let mut t = timer.write().unwrap();
+                                            let mut t = timer.write();
                                             match t.current_phase() {
                                                 TimerPhase::Running => t.pause(),
                                                 TimerPhase::Paused => t.resume(),
@@ -152,7 +152,7 @@ pub fn spawn_evdev_hotkey_thread(timer: SharedTimer, keys: Arc<GlobalHotkeys>) {
                                             }
                                         } else if pressed_code == keys.undo.load(Ordering::Relaxed)
                                         {
-                                            timer.write().unwrap().undo_split();
+                                            timer.write().undo_split();
                                         }
                                     }
                                 }

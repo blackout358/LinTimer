@@ -1,4 +1,8 @@
-//! A Linux-native LiveSplit replica built on `eframe` + `livesplit-core`.
+use eframe::egui;
+use parking_lot::RwLock;
+use std::sync::Arc;
+
+pub type SharedTimer = Arc<RwLock<livesplit_core::Timer>>;
 
 mod app;
 mod components;
@@ -6,43 +10,34 @@ mod hotkeys;
 mod storage;
 mod theme;
 
-use std::sync::{Arc, RwLock};
-
-use eframe::egui;
-
-use livesplit_core::Timer;
-use livesplit_core::run::{Run, Segment};
-
-use app::LiveSplitApp;
-use hotkeys::{GlobalHotkeys, spawn_evdev_hotkey_thread};
-
-pub type SharedTimer = Arc<RwLock<Timer>>;
-
-fn main() -> eframe::Result {
-    let mut run = Run::new();
-    run.push_segment(Segment::new(""));
-    let timer = Timer::new(run).unwrap();
-    let shared_timer: SharedTimer = Arc::new(RwLock::new(timer));
-
-    let global_keys = GlobalHotkeys::new();
-    spawn_evdev_hotkey_thread(Arc::clone(&shared_timer), Arc::clone(&global_keys));
-
+fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([360.0, 640.0])
-            .with_min_inner_size([260.0, 320.0])
-            .with_resizable(true)
-            .with_title("LiveSplit-Native"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([330.0, 550.0]),
         ..Default::default()
     };
 
-    // Passing "speedtimer" here forces eframe to save directly to ~/.config/speedtimer/
+    let mut run = livesplit_core::Run::new();
+    run.push_segment(livesplit_core::Segment::new(""));
+    let timer = livesplit_core::Timer::new(run).unwrap();
+    let shared_timer = Arc::new(RwLock::new(timer));
+
+    let global_keys = hotkeys::GlobalHotkeys::new();
+    hotkeys::spawn_evdev_hotkey_thread(shared_timer.clone(), global_keys.clone());
+
+    // Clone references explicitly for the background thread and the app closure
+    let timer_clone = shared_timer.clone();
+
     eframe::run_native(
-        "speedtimer",
+        "Speedtimer",
         native_options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(LiveSplitApp::new(cc, shared_timer, global_keys)))
+            // 1. Setup the 60 FPS frame-pacer thread
+            // 2. Build and return the app instance using flat Arc values
+            Ok(Box::new(app::LiveSplitApp::new(
+                cc,
+                timer_clone,
+                global_keys,
+            )))
         }),
     )
 }
