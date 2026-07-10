@@ -1,35 +1,44 @@
 //! A Linux-native LiveSplit replica built on `eframe` + `livesplit-core`.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use eframe::egui;
-use eframe::egui::{Color32, RichText, Vec2};
+use eframe::egui::{Color32, RichText};
 
-use evdev::{InputEventKind, Key};
+use evdev::{InputEventKind, Key as EvdevKey};
 
 use livesplit_core::layout::{ComponentState, Layout};
 use livesplit_core::run::parser::composite::parse as parse_lss;
 use livesplit_core::run::saver::livesplit::IoWrite;
 use livesplit_core::run::{Run, Segment};
 use livesplit_core::settings::SemanticColor;
-use livesplit_core::{Timer, TimerPhase};
+use livesplit_core::{Timer, TimerPhase, TimingMethod};
 
 type SharedTimer = Arc<RwLock<Timer>>;
 
+struct GlobalHotkeys {
+    split: AtomicU16,
+    skip: AtomicU16,
+    reset: AtomicU16,
+    // Used to intercept the next raw OS key press dynamically
+    listening_for_action: Arc<RwLock<Option<String>>>,
+}
+
 // ---------------------------------------------------------------------------
-// Hotkeys via evdev (Wayland- and X11-compatible)
+// Global Hotkeys via evdev (Background Thread Execution Loop)
 // ---------------------------------------------------------------------------
 
-fn spawn_evdev_hotkey_thread(timer: Arc<RwLock<Timer>>) {
+fn spawn_evdev_hotkey_thread(timer: SharedTimer, keys: Arc<GlobalHotkeys>) {
+    let listening_clone = Arc::clone(&keys.listening_for_action);
     std::thread::spawn(move || {
         let mut target_device = None;
         for path in evdev::enumerate() {
             let device = path.1;
             if device
                 .supported_keys()
-                .map_or(false, |keys| keys.contains(Key::KEY_SPACE))
+                .map_or(false, |k| k.contains(EvdevKey::KEY_SPACE))
             {
                 target_device = Some(device);
                 break;
@@ -44,31 +53,50 @@ fn spawn_evdev_hotkey_thread(timer: Arc<RwLock<Timer>>) {
                             continue;
                         }
 
-                        match event.kind() {
-                            InputEventKind::Key(Key::KEY_SPACE) => {
+                        if let InputEventKind::Key(pressed_raw_key) = event.kind() {
+                            let pressed_code = pressed_raw_key.code();
+
+                            // If the UI is waiting to rebind a key, intercept it here directly from the hardware
+                            let mut listen_lock = listening_clone.write().unwrap();
+                            if let Some(action) = listen_lock.take() {
+                                match action.as_str() {
+                                    "split" => keys.split.store(pressed_code, Ordering::Relaxed),
+                                    "skip" => keys.skip.store(pressed_code, Ordering::Relaxed),
+                                    "reset" => keys.reset.store(pressed_code, Ordering::Relaxed),
+                                    _ => {}
+                                }
+                                continue;
+                            }
+
+                            if pressed_code == keys.split.load(Ordering::Relaxed) {
                                 let mut t = timer.write().unwrap();
                                 if t.current_phase() == TimerPhase::NotRunning {
                                     t.start();
                                 } else {
                                     t.split();
                                 }
-                            }
-                            InputEventKind::Key(Key::KEY_BACKSPACE) => {
+                            } else if pressed_code == keys.skip.load(Ordering::Relaxed) {
+                                timer.write().unwrap().skip_split();
+                            } else if pressed_code == keys.reset.load(Ordering::Relaxed) {
                                 timer.write().unwrap().reset(true);
                             }
-                            _ => {}
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
     });
 }
 
 // ---------------------------------------------------------------------------
-// Color helpers
+// Native Scancode Mapping Conversions via Linux evdev
 // ---------------------------------------------------------------------------
+
+fn linux_code_to_string(code: u16) -> String {
+    let ev_key = EvdevKey::new(code);
+    format!("{:?}", ev_key).replace("KEY_", "")
+}
 
 fn semantic_color(color: SemanticColor) -> Color32 {
     match color {
@@ -92,12 +120,34 @@ fn join_title_line<T: AsRef<str>>(candidates: &[T]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// App Structure & Persistence Configuration
+// Configuration Profiles Storage
 // ---------------------------------------------------------------------------
 
-#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct AppStorage {
     last_opened_path: Option<PathBuf>,
+    even_row_color: [u8; 4],
+    odd_row_color: [u8; 4],
+    split_key_code: u16,
+    reset_key_code: u16,
+    skip_key_code: u16,
+    current_comparison: String,
+    timing_method: usize,
+}
+
+impl Default for AppStorage {
+    fn default() -> Self {
+        Self {
+            last_opened_path: None,
+            even_row_color: [25, 25, 25, 255],
+            odd_row_color: [32, 32, 32, 255],
+            split_key_code: EvdevKey::KEY_SPACE.code(),
+            reset_key_code: EvdevKey::KEY_BACKSPACE.code(),
+            skip_key_code: EvdevKey::KEY_S.code(),
+            current_comparison: "Personal Best".to_string(),
+            timing_method: 0,
+        }
+    }
 }
 
 struct LiveSplitApp {
@@ -107,16 +157,31 @@ struct LiveSplitApp {
     current_path: Option<PathBuf>,
     editor_open: bool,
     new_segment_name: String,
+
+    even_row_color: Color32,
+    odd_row_color: Color32,
+
+    current_comparison: String,
+    timing_method: TimingMethod,
+
+    global_keys: Arc<GlobalHotkeys>,
+    listening_action_name: Option<String>,
 }
 
 impl LiveSplitApp {
-    fn new(cc: &eframe::CreationContext<'_>, timer: SharedTimer) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        timer: SharedTimer,
+        global_keys: Arc<GlobalHotkeys>,
+    ) -> Self {
         let mut current_path = None;
+        let mut storage_config = AppStorage::default();
 
         if let Some(storage) = cc.storage {
             if let Some(stored_str) = storage.get_string("speedtimer_state") {
                 if let Ok(stored_data) = serde_json::from_str::<AppStorage>(&stored_str) {
-                    if let Some(ref path) = stored_data.last_opened_path {
+                    storage_config = stored_data;
+                    if let Some(ref path) = storage_config.last_opened_path {
                         if path.exists() {
                             if let Ok(data) = std::fs::read(path) {
                                 if let Ok(parsed) = parse_lss(&data, None) {
@@ -132,7 +197,22 @@ impl LiveSplitApp {
             }
         }
 
+        global_keys
+            .split
+            .store(storage_config.split_key_code, Ordering::Relaxed);
+        global_keys
+            .skip
+            .store(storage_config.skip_key_code, Ordering::Relaxed);
+        global_keys
+            .reset
+            .store(storage_config.reset_key_code, Ordering::Relaxed);
+
         let initial_phase = timer.read().unwrap().current_phase();
+        let timing_method = match storage_config.timing_method {
+            1 => TimingMethod::GameTime,
+            _ => TimingMethod::RealTime,
+        };
+
         Self {
             timer,
             layout: Layout::default_layout(),
@@ -140,6 +220,22 @@ impl LiveSplitApp {
             current_path,
             editor_open: false,
             new_segment_name: String::new(),
+            even_row_color: Color32::from_rgba_unmultiplied(
+                storage_config.even_row_color[0],
+                storage_config.even_row_color[1],
+                storage_config.even_row_color[2],
+                storage_config.even_row_color[3],
+            ),
+            odd_row_color: Color32::from_rgba_unmultiplied(
+                storage_config.odd_row_color[0],
+                storage_config.odd_row_color[1],
+                storage_config.odd_row_color[2],
+                storage_config.odd_row_color[3],
+            ),
+            current_comparison: storage_config.current_comparison,
+            timing_method,
+            global_keys,
+            listening_action_name: None,
         }
     }
 
@@ -155,7 +251,6 @@ impl LiveSplitApp {
                             .unwrap_or_else(|_| PathBuf::from("."));
                         let app_dir = home_dir.join(".local").join("share").join("speedtimer");
                         let _ = std::fs::create_dir_all(&app_dir);
-
                         app_dir.join("autosave.lss")
                     }
                 };
@@ -164,7 +259,6 @@ impl LiveSplitApp {
                     let writer = std::io::BufWriter::new(file);
                     let _ =
                         livesplit_core::run::saver::livesplit::save_timer(&timer, IoWrite(writer));
-                    println!("Auto-saved run completion to: {:?}", save_to_path);
                 }
             }
             self.last_phase = current_phase;
@@ -234,88 +328,82 @@ impl LiveSplitApp {
             }
 
             ComponentState::Splits(state) => {
-                let num_cols = 2 + state.column_labels.as_ref().map_or(1, |l| l.len());
                 let total_w = ui.available_width();
-
                 let data_col_w = 75.0;
-                let name_col_w = total_w - (data_col_w * (num_cols - 1) as f32) - 8.0;
 
-                egui::Grid::new("splits_grid")
-                    .num_columns(num_cols)
-                    .spacing([0.0, 6.0])
-                    .show(ui, |ui| {
-                        if let Some(labels) = &state.column_labels {
+                ui.vertical(|ui| {
+                    if let Some(labels) = &state.column_labels {
+                        ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("  Segment")
                                     .color(Color32::from_gray(130))
                                     .small(),
                             );
-                            for label in labels.iter().rev() {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(4.0);
+                                    for label in labels.iter().rev() {
+                                        ui.set_width(data_col_w);
                                         ui.label(
                                             RichText::new(&**label)
                                                 .color(Color32::from_gray(130))
                                                 .small(),
                                         );
-                                    },
-                                );
-                            }
-                            ui.end_row();
-                        }
+                                    }
+                                },
+                            );
+                        });
+                    }
 
-                        for split in &state.splits {
-                            let row_bg = if split.is_current_split {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 20)
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            // Column 1: Row Name Label with clean background wrapper
-                            let name_text = RichText::new(format!("  {}", split.name));
-                            let label_text = if split.is_current_split {
-                                name_text.strong().color(Color32::WHITE)
-                            } else {
-                                name_text.color(Color32::from_gray(200))
-                            };
+                    for (idx, split) in state.splits.iter().enumerate() {
+                        let row_bg = if split.is_current_split {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                        } else if idx % 2 == 0 {
+                            self.even_row_color
+                        } else {
+                            self.odd_row_color
+                        };
 
-                            let name_frame = egui::Frame::new()
-                                .fill(row_bg)
-                                .corner_radius(2.0)
-                                .inner_margin(egui::Margin::symmetric(0, 2)); // Fixed to integer literals
+                        let name_text = RichText::new(format!("  {}", split.name));
+                        let label_text = if split.is_current_split {
+                            name_text.strong().color(Color32::WHITE)
+                        } else {
+                            name_text.color(Color32::from_gray(200))
+                        };
 
-                            name_frame.show(ui, |ui| {
-                                ui.set_min_width(name_col_w);
-                                ui.label(label_text);
-                            });
+                        let (rect, _response) =
+                            ui.allocate_exact_size(egui::vec2(total_w, 24.0), egui::Sense::hover());
 
-                            // Dynamic Timing Columns
-                            for column in split.columns.iter().rev() {
-                                let color = semantic_color(column.semantic_color);
+                        ui.painter().rect_filled(rect, 2.0, row_bg);
 
-                                let data_frame = egui::Frame::new()
-                                    .fill(row_bg)
-                                    .corner_radius(2.0)
-                                    .inner_margin(egui::Margin::symmetric(0, 2)); // Fixed to integer literals
+                        let mut child_ui = ui.new_child(
+                            egui::UiBuilder::default()
+                                .max_rect(rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
 
-                                data_frame.show(ui, |ui| {
-                                    ui.set_min_width(data_col_w);
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(&*column.value)
-                                                    .monospace()
-                                                    .color(color)
-                                                    .strong(),
-                                            );
-                                        },
-                                    );
-                                });
-                            }
-                            ui.end_row();
-                        }
-                    });
+                        child_ui.horizontal(|ui| {
+                            ui.label(label_text);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(6.0);
+                                    for column in split.columns.iter().rev() {
+                                        ui.set_width(data_col_w);
+                                        let color = semantic_color(column.semantic_color);
+                                        ui.label(
+                                            RichText::new(&*column.value)
+                                                .monospace()
+                                                .color(color)
+                                                .strong(),
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                    }
+                });
             }
 
             ComponentState::Separator(_) => {
@@ -361,12 +449,61 @@ impl LiveSplitApp {
             }
         }
     }
+
+    fn draw_rebind_button(&mut self, ui: &mut egui::Ui, action_id: &str, current_code: u16) {
+        let is_listening = self.listening_action_name.as_deref() == Some(action_id);
+
+        // Sync button text state with the evdev background flag
+        if !is_listening
+            && self
+                .global_keys
+                .listening_for_action
+                .read()
+                .unwrap()
+                .is_none()
+        {
+            // Rebinding completed by thread
+        }
+
+        let label = if is_listening {
+            "Press any key...".to_string()
+        } else {
+            linux_code_to_string(current_code)
+        };
+
+        if ui.button(label).clicked() {
+            self.listening_action_name = Some(action_id.to_string());
+            *self.global_keys.listening_for_action.write().unwrap() = Some(action_id.to_string());
+        }
+
+        // Clean up UI local tracking variable if background thread completed interception
+        if is_listening
+            && self
+                .global_keys
+                .listening_for_action
+                .read()
+                .unwrap()
+                .is_none()
+        {
+            self.listening_action_name = None;
+        }
+    }
 }
 
 impl eframe::App for LiveSplitApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let cache = AppStorage {
             last_opened_path: self.current_path.clone(),
+            even_row_color: self.even_row_color.to_array(),
+            odd_row_color: self.odd_row_color.to_array(),
+            split_key_code: self.global_keys.split.load(Ordering::Relaxed),
+            reset_key_code: self.global_keys.reset.load(Ordering::Relaxed),
+            skip_key_code: self.global_keys.skip.load(Ordering::Relaxed),
+            current_comparison: self.current_comparison.clone(),
+            timing_method: match self.timing_method {
+                TimingMethod::GameTime => 1,
+                TimingMethod::RealTime => 0,
+            },
         };
         if let Ok(serialized) = serde_json::to_string(&cache) {
             storage.set_string("speedtimer_state", serialized);
@@ -377,12 +514,22 @@ impl eframe::App for LiveSplitApp {
         ui.ctx().request_repaint();
         self.check_auto_save();
 
-        let timer_lock = self.timer.read().expect("Lock failure");
+        let mut timer_lock = self.timer.write().expect("Lock failure");
+
+        timer_lock.set_current_timing_method(self.timing_method);
+        let _ = timer_lock.set_current_comparison(self.current_comparison.as_str());
+
         let snapshot = timer_lock.snapshot();
         let layout_state = self.layout.state(&snapshot);
+
+        let comparisons: Vec<String> = timer_lock
+            .run()
+            .custom_comparisons()
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
         drop(timer_lock);
 
-        // Header Menu Interface
         ui.horizontal(|ui| {
             ui.menu_button("File", |ui| {
                 if ui.button("Open Splits (.lss)...").clicked() {
@@ -406,22 +553,22 @@ impl eframe::App for LiveSplitApp {
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.toggle_value(&mut self.editor_open, "🛠 Edit Splits");
+                ui.toggle_value(&mut self.editor_open, "🛠 Settings & Splits");
             });
         });
 
         ui.add_space(4.0);
 
-        // Core Layout Management Viewport wrapper
         ui.vertical(|ui| {
             let scroll_height = if self.editor_open {
-                ui.available_height() - 220.0
+                ui.available_height() - 310.0
             } else {
                 ui.available_height() - 48.0
             };
 
             egui::ScrollArea::vertical()
                 .max_height(scroll_height)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     egui::Frame::new()
                         .fill(Color32::from_gray(20))
@@ -435,7 +582,6 @@ impl eframe::App for LiveSplitApp {
                         });
                 });
 
-            // Split Configuration Editor Drawer
             if self.editor_open {
                 ui.add_space(4.0);
                 egui::Frame::new()
@@ -444,33 +590,110 @@ impl eframe::App for LiveSplitApp {
                     .inner_margin(8.0)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.heading("Split Editor");
 
-                        let mut update_run = None;
-                        if let Ok(t) = self.timer.read() {
-                            update_run = Some(t.run().clone());
-                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                ui.heading("Global Options");
+                                ui.horizontal(|ui| {
+                                    ui.label("Even Rows:");
+                                    ui.color_edit_button_srgba(&mut self.even_row_color);
+                                    ui.label("Odd Rows:");
+                                    ui.color_edit_button_srgba(&mut self.odd_row_color);
+                                });
 
-                        if let Some(mut run) = update_run {
-                            ui.horizontal(|ui| {
-                                ui.label("Game:");
-                                let mut game = run.game_name().to_string();
-                                if ui.text_edit_singleline(&mut game).changed() {
-                                    run.set_game_name(game.as_str());
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Timing:");
+                                    ui.selectable_value(
+                                        &mut self.timing_method,
+                                        TimingMethod::RealTime,
+                                        "Real Time",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.timing_method,
+                                        TimingMethod::GameTime,
+                                        "Game Time",
+                                    );
+
+                                    ui.label("Comparison:");
+                                    egui::ComboBox::from_id_salt("comparison_select")
+                                        .selected_text(&self.current_comparison)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.current_comparison,
+                                                "Personal Best".to_string(),
+                                                "Personal Best",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.current_comparison,
+                                                "Best Segments".to_string(),
+                                                "Best Segments",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.current_comparison,
+                                                "Average Segments".to_string(),
+                                                "Average Segments",
+                                            );
+                                            for comp in &comparisons {
+                                                ui.selectable_value(
+                                                    &mut self.current_comparison,
+                                                    comp.clone(),
+                                                    comp,
+                                                );
+                                            }
+                                        });
+                                });
+
+                                ui.add_space(4.0);
+                                ui.label("Global Hotkeys:");
+                                ui.horizontal(|ui| {
+                                    ui.label("Split:");
+                                    self.draw_rebind_button(
+                                        ui,
+                                        "split",
+                                        self.global_keys.split.load(Ordering::Relaxed),
+                                    );
+
+                                    ui.label("Skip:");
+                                    self.draw_rebind_button(
+                                        ui,
+                                        "skip",
+                                        self.global_keys.skip.load(Ordering::Relaxed),
+                                    );
+
+                                    ui.label("Reset:");
+                                    self.draw_rebind_button(
+                                        ui,
+                                        "reset",
+                                        self.global_keys.reset.load(Ordering::Relaxed),
+                                    );
+                                });
+
+                                ui.separator();
+                                ui.heading("Split Editor");
+
+                                let mut update_run = None;
+                                if let Ok(t) = self.timer.read() {
+                                    update_run = Some(t.run().clone());
                                 }
-                                ui.label("Category:");
-                                let mut cat = run.category_name().to_string();
-                                if ui.text_edit_singleline(&mut cat).changed() {
-                                    run.set_category_name(cat.as_str());
-                                }
-                            });
 
-                            ui.separator();
+                                if let Some(mut run) = update_run {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Game:");
+                                        let mut game = run.game_name().to_string();
+                                        if ui.text_edit_singleline(&mut game).changed() {
+                                            run.set_game_name(game.as_str());
+                                        }
+                                        ui.label("Category:");
+                                        let mut cat = run.category_name().to_string();
+                                        if ui.text_edit_singleline(&mut cat).changed() {
+                                            run.set_category_name(cat.as_str());
+                                        }
+                                    });
 
-                            egui::ScrollArea::vertical()
-                                .max_height(90.0)
-                                .show(ui, |ui| {
-                                    let mut to_remove = None;
+                                    ui.add_space(4.0);
+
                                     for idx in 0..run.len() {
                                         ui.horizontal(|ui| {
                                             let mut name = run.segment(idx).name().to_string();
@@ -478,50 +701,47 @@ impl eframe::App for LiveSplitApp {
                                                 run.segment_mut(idx).set_name(name.as_str());
                                             }
                                             if ui.button("🗑").clicked() {
-                                                to_remove = Some(idx);
+                                                let mut items: Vec<Segment> =
+                                                    run.segments().iter().cloned().collect();
+                                                if items.len() > 1 {
+                                                    items.remove(idx);
+                                                } else {
+                                                    items[0] = Segment::new("");
+                                                }
+                                                let mut new_run = Run::new();
+                                                new_run.set_game_name(run.game_name());
+                                                new_run.set_category_name(run.category_name());
+                                                for s in items {
+                                                    new_run.push_segment(s);
+                                                }
+                                                run = new_run;
                                             }
                                         });
                                     }
-                                    if let Some(remove_idx) = to_remove {
-                                        let mut new_run = Run::new();
-                                        new_run.set_game_name(run.game_name());
-                                        new_run.set_category_name(run.category_name());
 
-                                        let mut items: Vec<Segment> =
-                                            run.segments().iter().cloned().collect();
-                                        if items.len() > 1 {
-                                            items.remove(remove_idx);
-                                        } else {
-                                            items[0] = Segment::new("");
+                                    ui.horizontal(|ui| {
+                                        ui.text_edit_singleline(&mut self.new_segment_name);
+                                        if ui.button("+ Add Segment").clicked() {
+                                            run.push_segment(Segment::new(
+                                                self.new_segment_name.as_str(),
+                                            ));
+                                            self.new_segment_name.clear();
                                         }
-                                        for s in items {
-                                            new_run.push_segment(s);
-                                        }
-                                        run = new_run;
+                                    });
+
+                                    if let Ok(mut t) = self.timer.write() {
+                                        let _ = t.set_run(run);
                                     }
-                                });
-
-                            ui.horizontal(|ui| {
-                                ui.text_edit_singleline(&mut self.new_segment_name);
-                                if ui.button("+ Add Segment").clicked() {
-                                    run.push_segment(Segment::new(self.new_segment_name.as_str()));
-                                    self.new_segment_name.clear();
                                 }
                             });
-
-                            if let Ok(mut t) = self.timer.write() {
-                                let _ = t.set_run(run);
-                            }
-                        }
                     });
             }
         });
 
         ui.add_space(6.0);
 
-        // Core Control Bar Panel Footer
         ui.horizontal(|ui| {
-            let btn_w = (ui.available_width() - 8.0) / 2.0;
+            let btn_w = (ui.available_width() - 12.0) / 3.0;
             if ui
                 .add_sized([btn_w, 30.0], egui::Button::new("Split / Start"))
                 .clicked()
@@ -532,6 +752,12 @@ impl eframe::App for LiveSplitApp {
                 } else {
                     t.split();
                 }
+            }
+            if ui
+                .add_sized([btn_w, 30.0], egui::Button::new("Skip"))
+                .clicked()
+            {
+                self.timer.write().expect("Lock failure").skip_split();
             }
             if ui
                 .add_sized([btn_w, 30.0], egui::Button::new("Reset"))
@@ -549,11 +775,18 @@ fn main() -> eframe::Result {
     let timer = Timer::new(run).unwrap();
     let shared_timer: SharedTimer = Arc::new(RwLock::new(timer));
 
-    spawn_evdev_hotkey_thread(Arc::clone(&shared_timer));
+    let global_keys = Arc::new(GlobalHotkeys {
+        split: AtomicU16::new(0),
+        skip: AtomicU16::new(0),
+        reset: AtomicU16::new(0),
+        listening_for_action: Arc::new(RwLock::new(None)),
+    });
+
+    spawn_evdev_hotkey_thread(Arc::clone(&shared_timer), Arc::clone(&global_keys));
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([360.0, 600.0])
+            .with_inner_size([360.0, 640.0])
             .with_title("LiveSplit-Native"),
         ..Default::default()
     };
@@ -563,7 +796,7 @@ fn main() -> eframe::Result {
         native_options,
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(LiveSplitApp::new(cc, shared_timer)))
+            Ok(Box::new(LiveSplitApp::new(cc, shared_timer, global_keys)))
         }),
     )
 }
