@@ -24,12 +24,34 @@ pub fn render_component(ui: &mut egui::Ui, component: &ComponentState, rows: &Ro
 
             ui.vertical_centered(|ui| {
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(line1)
-                        .size(18.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
+
+                // This horizontal layout handles the "Line 1" row containing the Title and Attempts
+                ui.horizontal(|ui| {
+                    // Invisible spacer to help keep the title centred
+                    // ui.add_sized([40.0, 1.0], egui::Label::new(""));
+
+                    ui.with_layout(
+                        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                        |ui| {
+                            ui.label(
+                                RichText::new(line1)
+                                    .size(18.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                        },
+                    );
+
+                    // Push the attempt count to the far right of the first line
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{}", state.attempts.unwrap()))
+                                .size(12.0)
+                                .color(Color32::from_gray(140)),
+                        );
+                    });
+                });
+
                 if !line2.is_empty() {
                     ui.label(
                         RichText::new(line2)
@@ -144,21 +166,24 @@ pub fn render_component(ui: &mut egui::Ui, component: &ComponentState, rows: &Ro
 
                         child_ui.horizontal(|ui| {
                             ui.label(label_text);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add_space(6.0);
-                                for column in split.columns.iter().rev() {
-                                    let color = semantic_color(column.semantic_color);
-                                    ui.add_sized(
-                                        [data_col_w, 24.0],
-                                        egui::Label::new(
-                                            RichText::new(&*column.value)
-                                                .monospace()
-                                                .color(color)
-                                                .strong(),
-                                        ),
-                                    );
-                                }
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(6.0);
+                                    for column in split.columns.iter().rev() {
+                                        let color = semantic_color(column.semantic_color);
+                                        ui.add_sized(
+                                            [data_col_w, 24.0],
+                                            egui::Label::new(
+                                                RichText::new(&*column.value)
+                                                    .monospace()
+                                                    .color(color)
+                                                    .strong(),
+                                            ),
+                                        );
+                                    }
+                                },
+                            );
                         });
                     });
 
