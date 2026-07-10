@@ -16,16 +16,7 @@ use crate::components::{RowColors, render_component};
 use crate::hotkeys::{GlobalHotkeys, linux_code_to_string};
 use crate::storage::AppStorage;
 
-/// Builds the layout by hand rather than using `Layout::default_layout()` so
-/// we know exactly what's in it -- in particular this guarantees Previous
-/// Segment / Sum of Best / Possible Time Save are present, at the bottom.
-///
-/// Method names (`push`, `Component::new()`) match recent livesplit-core;
-/// check `cargo doc --open -p livesplit-core` if your version differs.
 fn build_layout() -> Layout {
-    // Layout::push takes ownership of the concrete component struct directly
-    // (via `Into<Component>`) -- no Box needed except for DetailedTimer,
-    // which this app doesn't use.
     let mut layout = Layout::new();
     layout.push(livesplit_core::component::title::Component::new());
     layout.push(livesplit_core::component::splits::Component::new());
@@ -34,6 +25,17 @@ fn build_layout() -> Layout {
     layout.push(livesplit_core::component::sum_of_best::Component::new());
     layout.push(livesplit_core::component::possible_time_save::Component::new());
     layout
+}
+
+/// Helper to get the canonical path for config storage: ~/.config/speedtimer/state.json
+fn get_config_path() -> PathBuf {
+    let home_dir = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    home_dir
+        .join(".config")
+        .join("speedtimer")
+        .join("state.json")
 }
 
 pub struct LiveSplitApp {
@@ -65,8 +67,10 @@ impl LiveSplitApp {
         let mut current_path = None;
         let mut cfg = AppStorage::default();
 
-        if let Some(storage) = cc.storage {
-            if let Some(stored_str) = storage.get_string("speedtimer_state") {
+        // Read configuration directly from disk if available
+        let config_file = get_config_path();
+        if config_file.exists() {
+            if let Ok(stored_str) = std::fs::read_to_string(&config_file) {
                 if let Ok(stored) = serde_json::from_str::<AppStorage>(&stored_str) {
                     cfg = stored;
                     if let Some(ref path) = cfg.last_opened_path {
@@ -133,20 +137,51 @@ impl LiveSplitApp {
         }
     }
 
+    /// Manually persist data directly to disk immediately when values change
+    fn force_save_state(&self) {
+        let config_file = get_config_path();
+        if let Some(parent) = config_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let cache = AppStorage {
+            last_opened_path: self.current_path.clone(),
+            even_row_color: self.even_row_color.to_array(),
+            odd_row_color: self.odd_row_color.to_array(),
+            split_key_code: self.global_keys.split.load(Ordering::Relaxed),
+            reset_key_code: self.global_keys.reset.load(Ordering::Relaxed),
+            skip_key_code: self.global_keys.skip.load(Ordering::Relaxed),
+            pause_key_code: self.global_keys.pause.load(Ordering::Relaxed),
+            undo_key_code: self.global_keys.undo.load(Ordering::Relaxed),
+            current_comparison: self.current_comparison.clone(),
+            timing_method: match self.timing_method {
+                TimingMethod::GameTime => 1,
+                TimingMethod::RealTime => 0,
+            },
+            ui_scale: self.ui_scale,
+        };
+
+        if let Ok(serialized) = serde_json::to_string_pretty(&cache) {
+            let _ = std::fs::write(config_file, serialized);
+        }
+    }
+
     fn check_auto_save(&mut self) {
         if let Ok(timer) = self.timer.read() {
             let current_phase = timer.current_phase();
             if current_phase == TimerPhase::Ended && self.last_phase != TimerPhase::Ended {
+                let home_dir = std::env::var("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("."));
+                let state_dir = home_dir.join(".local").join("state").join("speedtimer");
+                let _ = std::fs::create_dir_all(&state_dir);
+
                 let save_to_path = match &self.current_path {
-                    Some(path) => path.clone(),
-                    None => {
-                        let home_dir = std::env::var("HOME")
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|_| PathBuf::from("."));
-                        let app_dir = home_dir.join(".local").join("share").join("speedtimer");
-                        let _ = std::fs::create_dir_all(&app_dir);
-                        app_dir.join("autosave.lss")
+                    Some(path) => {
+                        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+                        state_dir.join(format!("{}.bak", file_name))
                     }
+                    None => state_dir.join("unsaved_run.lss.bak"),
                 };
 
                 match std::fs::File::create(&save_to_path) {
@@ -182,6 +217,7 @@ impl LiveSplitApp {
                             *timer = livesplit_core::Timer::new(parsed.run).unwrap();
                             self.current_path = Some(path);
                             self.status_message = None;
+                            self.force_save_state();
                         }
                     }
                     Err(e) => {
@@ -217,6 +253,7 @@ impl LiveSplitApp {
                         } else {
                             self.current_path = Some(path);
                             self.status_message = None;
+                            self.force_save_state();
                         }
                     }
                     Err(e) => self.status_message = Some(format!("Save failed: {e}")),
@@ -248,6 +285,7 @@ impl LiveSplitApp {
                 .is_none()
         {
             self.listening_action_name = None;
+            self.force_save_state();
         }
     }
 
@@ -269,6 +307,7 @@ impl LiveSplitApp {
                         new_run.push_segment(Segment::new(""));
                         *t = livesplit_core::Timer::new(new_run).unwrap();
                         self.current_path = None;
+                        self.force_save_state();
                     }
                     ui.close();
                 }
@@ -334,9 +373,19 @@ impl LiveSplitApp {
         ui.heading("Global Options");
         ui.horizontal(|ui| {
             ui.label("Even Rows:");
-            ui.color_edit_button_srgba(&mut self.even_row_color);
+            if ui
+                .color_edit_button_srgba(&mut self.even_row_color)
+                .changed()
+            {
+                self.force_save_state();
+            }
             ui.label("Odd Rows:");
-            ui.color_edit_button_srgba(&mut self.odd_row_color);
+            if ui
+                .color_edit_button_srgba(&mut self.odd_row_color)
+                .changed()
+            {
+                self.force_save_state();
+            }
         });
 
         ui.horizontal(|ui| {
@@ -346,19 +395,31 @@ impl LiveSplitApp {
                 .changed()
             {
                 ui.ctx().set_pixels_per_point(self.ui_scale);
+                self.force_save_state();
             }
         });
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Timing:");
-            ui.selectable_value(&mut self.timing_method, TimingMethod::RealTime, "Real Time");
-            ui.selectable_value(&mut self.timing_method, TimingMethod::GameTime, "Game Time");
+            if ui
+                .selectable_value(&mut self.timing_method, TimingMethod::RealTime, "Real Time")
+                .changed()
+            {
+                self.force_save_state();
+            }
+            if ui
+                .selectable_value(&mut self.timing_method, TimingMethod::GameTime, "Game Time")
+                .changed()
+            {
+                self.force_save_state();
+            }
 
             ui.label("Comparison:");
-            egui::ComboBox::from_id_salt("comparison_select")
+            let comp_combo = egui::ComboBox::from_id_salt("comparison_select")
                 .selected_text(&self.current_comparison)
                 .show_ui(ui, |ui| {
+                    let mut changed = false;
                     for builtin in [
                         "Personal Best",
                         "Best Segments",
@@ -368,16 +429,31 @@ impl LiveSplitApp {
                         "Balanced PB",
                         "Latest Run",
                     ] {
-                        ui.selectable_value(
-                            &mut self.current_comparison,
-                            builtin.to_string(),
-                            builtin,
-                        );
+                        if ui
+                            .selectable_value(
+                                &mut self.current_comparison,
+                                builtin.to_string(),
+                                builtin,
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
                     }
                     for comp in comparisons {
-                        ui.selectable_value(&mut self.current_comparison, comp.clone(), comp);
+                        if ui
+                            .selectable_value(&mut self.current_comparison, comp.clone(), comp)
+                            .changed()
+                        {
+                            changed = true;
+                        }
                     }
+                    changed
                 });
+
+            if comp_combo.inner.unwrap_or(false) {
+                self.force_save_state();
+            }
         });
 
         ui.add_space(4.0);
@@ -461,34 +537,12 @@ impl LiveSplitApp {
 }
 
 impl eframe::App for LiveSplitApp {
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let cache = AppStorage {
-            last_opened_path: self.current_path.clone(),
-            even_row_color: self.even_row_color.to_array(),
-            odd_row_color: self.odd_row_color.to_array(),
-            split_key_code: self.global_keys.split.load(Ordering::Relaxed),
-            reset_key_code: self.global_keys.reset.load(Ordering::Relaxed),
-            skip_key_code: self.global_keys.skip.load(Ordering::Relaxed),
-            pause_key_code: self.global_keys.pause.load(Ordering::Relaxed),
-            undo_key_code: self.global_keys.undo.load(Ordering::Relaxed),
-            current_comparison: self.current_comparison.clone(),
-            timing_method: match self.timing_method {
-                TimingMethod::GameTime => 1,
-                TimingMethod::RealTime => 0,
-            },
-            ui_scale: self.ui_scale,
-        };
-        if let Ok(serialized) = serde_json::to_string(&cache) {
-            storage.set_string("speedtimer_state", serialized);
-        }
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        // Handled directly inside force_save_state
+        self.force_save_state();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // This eframe version's App::ui hands us a Ui for the whole window
-        // (not a Context), and egui's TopBottomPanel/SidePanel have been
-        // unified into a single `egui::Panel` builder whose `.show()` takes
-        // that same `&mut Ui` rather than a `&Context`. So every panel below
-        // nests inside `ui` instead of attaching to `ctx`.
         ui.ctx().request_repaint();
         self.check_auto_save();
 
@@ -518,10 +572,6 @@ impl eframe::App for LiveSplitApp {
         });
 
         if self.editor_open {
-            // Resizable + scrollable: it claims exactly the space it's given,
-            // the user can drag it bigger/smaller, and the splits list below
-            // (in CentralPanel) automatically shrinks/grows to fill whatever
-            // is left. No manual height subtraction needed anywhere.
             egui::Panel::bottom("editor")
                 .resizable(true)
                 .default_size(280.0)

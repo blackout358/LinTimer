@@ -36,8 +36,9 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
+    // Passing "speedtimer" here forces eframe to save directly to ~/.config/speedtimer/
     eframe::run_native(
-        "LiveSplit",
+        "speedtimer",
         native_options,
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
