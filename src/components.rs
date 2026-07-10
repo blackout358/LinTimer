@@ -1,0 +1,180 @@
+//! Turns a `livesplit_core::layout::ComponentState` into egui widgets.
+//!
+//! NOTE: "Previous Segment", "Sum of Best", and "Possible Time Save" are not
+//! separate enum variants in livesplit-core -- they're all represented as
+//! `ComponentState::KeyValue`, same as this file's `KeyValue` arm below. So as
+//! long as those components are present in the `Layout` you built (see
+//! `app.rs`), they render automatically here with zero extra code.
+
+use eframe::egui::{self, Color32, RichText};
+use livesplit_core::layout::ComponentState;
+
+use crate::theme::{join_title_line, semantic_color};
+
+pub struct RowColors {
+    pub even: Color32,
+    pub odd: Color32,
+}
+
+pub fn render_component(ui: &mut egui::Ui, component: &ComponentState, rows: &RowColors) {
+    match component {
+        ComponentState::Title(state) => {
+            let line1 = join_title_line(&state.line1);
+            let line2 = join_title_line(&state.line2);
+
+            ui.vertical_centered(|ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(line1)
+                        .size(18.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                if !line2.is_empty() {
+                    ui.label(
+                        RichText::new(line2)
+                            .size(12.0)
+                            .color(Color32::from_gray(140)),
+                    );
+                }
+                ui.add_space(4.0);
+            });
+        }
+
+        ComponentState::Timer(state) => {
+            let color = semantic_color(state.semantic_color);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(&*state.fraction)
+                        .monospace()
+                        .size(26.0)
+                        .color(color),
+                );
+                ui.label(
+                    RichText::new(&*state.time)
+                        .monospace()
+                        .size(50.0)
+                        .color(color)
+                        .strong(),
+                );
+            });
+        }
+
+        // Covers Previous Segment / Sum of Best / Possible Time Save too.
+        ComponentState::KeyValue(state) => {
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new(&*state.key).color(Color32::from_gray(160)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(6.0);
+                    let color = semantic_color(state.semantic_color);
+                    ui.label(
+                        RichText::new(&*state.value)
+                            .color(color)
+                            .monospace()
+                            .strong(),
+                    );
+                });
+            });
+        }
+
+        ComponentState::Splits(state) => {
+            let total_w = ui.available_width();
+            // Scale the data columns with the window instead of a fixed
+            // pixel width, so narrow/wide windows both look reasonable.
+            let num_cols = state
+                .column_labels
+                .as_ref()
+                .map(|l| l.len())
+                .unwrap_or(1)
+                .max(1);
+            let data_col_w = ((total_w * 0.55) / num_cols as f32).clamp(55.0, 110.0);
+
+            ui.vertical(|ui| {
+                if let Some(labels) = &state.column_labels {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("  Segment")
+                                .color(Color32::from_gray(130))
+                                .small(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(4.0);
+                            for label in labels.iter().rev() {
+                                ui.add_sized(
+                                    [data_col_w, 16.0],
+                                    egui::Label::new(
+                                        RichText::new(&**label)
+                                            .color(Color32::from_gray(130))
+                                            .small(),
+                                    ),
+                                );
+                            }
+                        });
+                    });
+                }
+
+                for (idx, split) in state.splits.iter().enumerate() {
+                    let row_bg = if split.is_current_split {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                    } else if idx % 2 == 0 {
+                        rows.even
+                    } else {
+                        rows.odd
+                    };
+
+                    let name_text = RichText::new(format!("  {}", split.name));
+                    let label_text = if split.is_current_split {
+                        name_text.strong().color(Color32::WHITE)
+                    } else {
+                        name_text.color(Color32::from_gray(200))
+                    };
+
+                    let row = ui.scope(|ui| {
+                        let (rect, _response) =
+                            ui.allocate_exact_size(egui::vec2(total_w, 24.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 2.0, row_bg);
+
+                        let mut child_ui = ui.new_child(
+                            egui::UiBuilder::default()
+                                .max_rect(rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+
+                        child_ui.horizontal(|ui| {
+                            ui.label(label_text);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_space(6.0);
+                                for column in split.columns.iter().rev() {
+                                    let color = semantic_color(column.semantic_color);
+                                    ui.add_sized(
+                                        [data_col_w, 24.0],
+                                        egui::Label::new(
+                                            RichText::new(&*column.value)
+                                                .monospace()
+                                                .color(color)
+                                                .strong(),
+                                        ),
+                                    );
+                                }
+                            });
+                        });
+                    });
+
+                    // Auto-scroll: keep the active split visible as the run
+                    // progresses through a long splits list.
+                    if split.is_current_split {
+                        row.response.scroll_to_me(Some(egui::Align::Center));
+                    }
+                }
+            });
+        }
+
+        ComponentState::Separator(_) => {
+            ui.separator();
+        }
+
+        _ => {}
+    }
+}
