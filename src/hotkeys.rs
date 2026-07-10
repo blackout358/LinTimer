@@ -166,9 +166,7 @@ pub fn spawn_evdev_hotkey_thread(timer: SharedTimer, keys: Arc<GlobalHotkeys>) {
                     }
 
                     if did_update {
-                        println!("Did Update");
                         if let Some(ctx) = keys.egui_ctx.read().as_ref() {
-                            println!("Drawing");
                             ctx.request_repaint();
                         }
                     }

@@ -16,7 +16,12 @@ pub struct RowColors {
     pub odd: Color32,
 }
 
-pub fn render_component(ui: &mut egui::Ui, component: &ComponentState, rows: &RowColors) {
+pub fn render_component(
+    ui: &mut egui::Ui,
+    component: &ComponentState,
+    rows: &RowColors,
+    should_scroll: &mut bool,
+) {
     match component {
         ComponentState::Title(state) => {
             let line1 = join_title_line(&state.line1);
@@ -65,21 +70,26 @@ pub fn render_component(ui: &mut egui::Ui, component: &ComponentState, rows: &Ro
 
         ComponentState::Timer(state) => {
             let color = semantic_color(state.semantic_color);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(&*state.fraction)
-                        .monospace()
-                        .size(26.0)
-                        .color(color),
-                );
-                ui.label(
-                    RichText::new(&*state.time)
-                        .monospace()
-                        .size(50.0)
-                        .color(color)
-                        .strong(),
-                );
+
+            ui.horizontal(|ui| {
+                ui.set_height(52.0);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(&*state.fraction)
+                            .monospace()
+                            .size(24.0)
+                            .color(color),
+                    );
+
+                    ui.label(
+                        RichText::new(&*state.time)
+                            .monospace()
+                            .size(46.0)
+                            .strong()
+                            .color(color),
+                    );
+                });
             });
         }
 
@@ -189,8 +199,12 @@ pub fn render_component(ui: &mut egui::Ui, component: &ComponentState, rows: &Ro
 
                     // Auto-scroll: keep the active split visible as the run
                     // progresses through a long splits list.
-                    if split.is_current_split {
+                    // if split.is_current_split {
+                    //     row.response.scroll_to_me(Some(egui::Align::Center));
+                    // }
+                    if split.is_current_split && *should_scroll {
                         row.response.scroll_to_me(Some(egui::Align::Center));
+                        *should_scroll = false
                     }
                 }
             });

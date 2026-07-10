@@ -55,6 +55,9 @@ pub struct LiveSplitApp {
 
     global_keys: Arc<GlobalHotkeys>,
     listening_action_name: Option<String>,
+
+    last_current_split: Option<usize>,
+    should_scroll: bool,
 }
 
 impl LiveSplitApp {
@@ -98,6 +101,7 @@ impl LiveSplitApp {
             .pause
             .store(cfg.pause_key_code, Ordering::Relaxed);
         global_keys.undo.store(cfg.undo_key_code, Ordering::Relaxed);
+        *global_keys.egui_ctx.write() = Some(cc.egui_ctx.clone());
 
         cc.egui_ctx.set_pixels_per_point(cfg.ui_scale);
 
@@ -133,6 +137,8 @@ impl LiveSplitApp {
             ui_scale: cfg.ui_scale,
             global_keys,
             listening_action_name: None,
+            last_current_split: None,
+            should_scroll: true,
         }
     }
 
@@ -265,21 +271,10 @@ impl LiveSplitApp {
 
         if ui.button(label).clicked() {
             self.listening_action_name = Some(action_id.to_string());
-            *self
-                .global_keys
-                .listening_for_action
-                .write()
-                .expect("Lock failure") = Some(action_id.to_string());
+            *self.global_keys.listening_for_action.write() = Some(action_id.to_string());
         }
 
-        if is_listening
-            && self
-                .global_keys
-                .listening_for_action
-                .read()
-                .expect("Lock failure")
-                .is_none()
-        {
+        if is_listening && self.global_keys.listening_for_action.read().is_none() {
             self.listening_action_name = None;
             self.force_save_state();
         }
@@ -499,6 +494,19 @@ impl eframe::App for LiveSplitApp {
             .collect();
         drop(timer_lock);
 
+        let current_split = layout_state.components.iter().find_map(|component| {
+            if let ComponentState::Splits(state) = component {
+                state.splits.iter().position(|s| s.is_current_split)
+            } else {
+                None
+            }
+        });
+
+        if current_split != self.last_current_split {
+            self.last_current_split = current_split;
+            self.should_scroll = true;
+        }
+
         egui::Panel::top("menu_bar").show(ui, |ui| {
             ui.add_space(2.0);
             self.draw_menu_bar(ui);
@@ -544,7 +552,6 @@ impl eframe::App for LiveSplitApp {
                 }
             }
         }
-
         let rows = RowColors {
             even: self.even_row_color,
             odd: self.odd_row_color,
@@ -556,27 +563,49 @@ impl eframe::App for LiveSplitApp {
                 .corner_radius(6.0)
                 .inner_margin(6.0)
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-
-                    for comp in top_components {
-                        render_component(ui, comp, &rows);
+                    // ---------- Title ----------
+                    for comp in &top_components {
+                        render_component(ui, comp, &rows, &mut self.should_scroll);
                     }
 
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                        for comp in bottom_components.iter().rev() {
-                            render_component(ui, comp, &rows);
-                        }
+                    ui.add_space(4.0);
 
-                        if !middle_components.is_empty() {
+                    // ---------- Bottom widgets ----------
+                    let mut bottom_height = 0.0;
+                    for comp in &bottom_components {
+                        bottom_height += match comp {
+                            ComponentState::Timer(_) => 72.0,
+                            ComponentState::KeyValue(_) => 22.0,
+                            ComponentState::Separator(_) => 8.0,
+                            _ => 22.0,
+                        };
+                    }
+
+                    let available = ui.available_height();
+                    let split_height = (available - bottom_height).max(100.0);
+
+                    // ---------- Splits ----------
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), split_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
                             egui::ScrollArea::vertical()
+                                .id_salt("splits_scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    for comp in middle_components {
-                                        render_component(ui, comp, &rows);
+                                    for comp in &middle_components {
+                                        render_component(ui, comp, &rows, &mut self.should_scroll);
                                     }
                                 });
-                        }
-                    });
+                        },
+                    );
+
+                    ui.add_space(6.0);
+
+                    // ---------- Timer / Stats ----------
+                    for comp in &bottom_components {
+                        render_component(ui, comp, &rows, &mut self.should_scroll);
+                    }
                 });
         });
 
