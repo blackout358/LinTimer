@@ -1,0 +1,11 @@
+[package]
+name = "speedtimer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.35.0"
+egui = "0.35.0"
+egui_plot = "0.36.0"
+livesplit-core = "0.13.0"
+evdev = "0.12.0"
