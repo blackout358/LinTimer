@@ -1,17 +1,13 @@
 //! A Linux-native LiveSplit replica built on `eframe` + `livesplit-core`.
 //!
 //! Hotkeys are read directly from the kernel input subsystem via `evdev`,
-//! so this works identically under X11 and Wayland (unlike hotkey crates that
-//! rely on grabbing global shortcuts through the window system, which Wayland
-//! compositors generally don't allow).
+//! so this works identically under X11 and Wayland.
 //!
 //! NOTE: reading /dev/input/eventN requires permission. Either run as root,
-//! add your user to the `input` group (`sudo usermod -aG input $USER`, then
-//! re-login), or install a udev rule granting access.
+//! add your user to the `input` group (`sudo usermod -aG input $USER`), or
+//! install a udev rule granting access.
 
-use std::str::FromStr;
 use std::sync::{Arc, RwLock};
-use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
@@ -20,6 +16,8 @@ use eframe::egui::{Color32, RichText};
 use evdev::{InputEventKind, Key};
 
 use livesplit_core::layout::{ComponentState, Layout, LayoutState};
+use livesplit_core::run::parser::composite::parse as parse_lss;
+use livesplit_core::run::saver::livesplit::IoWrite;
 use livesplit_core::run::{Run, Segment};
 use livesplit_core::settings::{Color as LsColor, SemanticColor};
 use livesplit_core::{Timer, TimerPhase};
@@ -44,13 +42,10 @@ fn build_placeholder_run() -> Run {
 // Hotkeys via evdev (Wayland- and X11-compatible)
 // ---------------------------------------------------------------------------
 
-/// Spawns a background thread listening directly to kernel hardware events.
-/// Space starts the run / advances splits; Backspace resets the current attempt.
 fn spawn_evdev_hotkey_thread(timer: Arc<RwLock<Timer>>) {
     std::thread::spawn(move || {
         let mut target_device = None;
         for path in evdev::enumerate() {
-            // evdev 0.12.0 returns the raw device on the second index.
             let device = path.1;
             if device
                 .supported_keys()
@@ -66,7 +61,6 @@ fn spawn_evdev_hotkey_thread(timer: Arc<RwLock<Timer>>) {
             loop {
                 if let Ok(events) = device.fetch_events() {
                     for event in events {
-                        // value 1 == key-down; ignore repeats (2) and key-up (0).
                         if event.value() != 1 {
                             continue;
                         }
@@ -152,13 +146,12 @@ impl LiveSplitApp {
         let snapshot = timer.snapshot();
         self.layout.state(&snapshot)
     }
-    fn render_component(ui: &mut egui::Ui, component: &ComponentState) {
+
+    fn render_component(&self, ui: &mut egui::Ui, component: &ComponentState) {
         match component {
             ComponentState::Title(state) => {
                 let line1 = join_title_line(&state.line1);
                 let line2 = join_title_line(&state.line2);
-                // let line1 = String::from_str("line1").unwrap();
-                // let line2 = String::from_str("line2").unwrap();
 
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(line1).heading().strong());
@@ -181,8 +174,6 @@ impl LiveSplitApp {
                 });
             }
 
-            // Previous Segment, Possible Time Save, Current Pace, Sum of Best, etc.
-            // all render through this single consolidated variant.
             ComponentState::KeyValue(state) => {
                 ui.horizontal(|ui| {
                     ui.label(&*state.key);
@@ -195,18 +186,27 @@ impl LiveSplitApp {
 
             ComponentState::Splits(state) => {
                 let num_cols = 2 + state.column_labels.as_ref().map_or(1, |l| l.len());
-                let col_width = ui.available_width() / (num_cols as f32);
-                // println!("{}", col_width);
+                let total_w = ui.available_width();
+
+                let data_col_w = 70.0;
+                let name_col_w = total_w - (data_col_w * (num_cols - 1) as f32);
 
                 egui::Grid::new("splits_grid")
                     .num_columns(num_cols)
                     .striped(true)
-                    .min_col_width(col_width)
+                    .spacing([0.0, 6.0])
                     .show(ui, |ui| {
                         if let Some(labels) = &state.column_labels {
+                            ui.set_min_width(name_col_w);
                             ui.label(RichText::new("Segment").strong());
                             for label in labels.iter().rev() {
-                                ui.label(RichText::new(&**label).strong());
+                                ui.set_min_width(data_col_w);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(RichText::new(&**label).strong());
+                                    },
+                                );
                             }
                             ui.end_row();
                         }
@@ -218,11 +218,21 @@ impl LiveSplitApp {
                             } else {
                                 name_text
                             };
+
+                            ui.set_min_width(name_col_w);
                             ui.label(name_text);
 
                             for column in split.columns.iter().rev() {
                                 let color = semantic_color(column.semantic_color);
-                                ui.label(RichText::new(&*column.value).monospace().color(color));
+                                ui.set_min_width(data_col_w);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(&*column.value).monospace().color(color),
+                                        );
+                                    },
+                                );
                             }
                             ui.end_row();
                         }
@@ -236,36 +246,81 @@ impl LiveSplitApp {
             _ => {}
         }
     }
+
+    fn handle_load(&self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("LiveSplit Splits", &["lss"])
+            .pick_file()
+        {
+            if let Ok(data) = std::fs::read(path) {
+                if let Ok(parsed) = parse_lss(&data, None) {
+                    if let Ok(mut timer) = self.timer.write() {
+                        *timer = Timer::new(parsed.run).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_save(&self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("LiveSplit Splits", &["lss"])
+            .save_file()
+        {
+            if let Ok(timer) = self.timer.read() {
+                if let Ok(file) = std::fs::File::create(path) {
+                    let mut writer = std::io::BufWriter::new(file);
+                    let _ =
+                        livesplit_core::run::saver::livesplit::save_timer(&timer, IoWrite(writer));
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for LiveSplitApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui.ctx().request_repaint();
-
         let layout_state = self.current_layout_state();
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_space(8.0);
-            for component in &layout_state.components {
-                Self::render_component(ui, component);
-                ui.add_space(6.0);
-            }
-
-            ui.add_space(12.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Start / Split (Space)").clicked() {
-                    let mut t = self.timer.write().expect("timer lock poisoned");
-                    if t.current_phase() == TimerPhase::NotRunning {
-                        t.start();
-                    } else {
-                        t.split();
-                    }
+        ui.horizontal(|ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Open Splits (.lss)...").clicked() {
+                    self.handle_load();
+                    ui.close();
                 }
-                if ui.button("Reset (Backspace)").clicked() {
-                    self.timer.write().expect("timer lock poisoned").reset(true);
+                if ui.button("Save Splits (.lss)...").clicked() {
+                    self.handle_save();
+                    ui.close();
                 }
             });
+        });
+
+        ui.separator();
+
+        egui::ScrollArea::vertical()
+            .max_height(ui.available_height() - 40.0)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                for component in &layout_state.components {
+                    self.render_component(ui, component);
+                    ui.add_space(6.0);
+                }
+            });
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Start / Split (Space)").clicked() {
+                let mut t = self.timer.write().expect("timer lock poisoned");
+                if t.current_phase() == TimerPhase::NotRunning {
+                    t.start();
+                } else {
+                    t.split();
+                }
+            }
+            if ui.button("Reset (Backspace)").clicked() {
+                self.timer.write().expect("timer lock poisoned").reset(true);
+            }
         });
     }
 }
@@ -283,7 +338,7 @@ fn main() -> eframe::Result {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([340.0, 480.0])
+            .with_inner_size([340.0, 550.0])
             .with_title("LiveSplit"),
         ..Default::default()
     };
