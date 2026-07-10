@@ -3,13 +3,15 @@
 //! Runs on a background thread so it keeps working while the egui window
 //! doesn't have input focus, which is the whole point for a speedrun timer.
 
+use eframe::egui::Context;
 use evdev::{Device, EventType, KeyCode};
 use livesplit_core::TimerPhase;
 use nix::poll::{PollFd, PollFlags, poll};
+use parking_lot::RwLock;
 use std::os::fd::BorrowedFd;
 use std::os::unix::io::AsRawFd;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, RwLock};
 
 use crate::SharedTimer;
 
@@ -21,7 +23,9 @@ pub struct GlobalHotkeys {
     pub undo: AtomicU16,
     /// When `Some(action)`, the next raw keypress on any device is bound to
     /// that action instead of being treated as a hotkey trigger.
-    pub listening_for_action: Arc<RwLock<Option<String>>>,
+    pub listening_for_action: RwLock<Option<String>>,
+    /// Handle to the egui context to force immediate repaints on input.
+    pub egui_ctx: RwLock<Option<Context>>,
 }
 
 impl GlobalHotkeys {
@@ -32,7 +36,8 @@ impl GlobalHotkeys {
             reset: AtomicU16::new(0),
             pause: AtomicU16::new(0),
             undo: AtomicU16::new(0),
-            listening_for_action: Arc::new(RwLock::new(None)),
+            listening_for_action: RwLock::new(None),
+            egui_ctx: RwLock::new(None),
         })
     }
 }
@@ -65,8 +70,6 @@ fn enumerate_keyboards() -> Vec<Device> {
 }
 
 pub fn spawn_evdev_hotkey_thread(timer: SharedTimer, keys: Arc<GlobalHotkeys>) {
-    let listening_clone = Arc::clone(&keys.listening_for_action);
-
     std::thread::spawn(move || {
         let mut devices = enumerate_keyboards();
         if devices.is_empty() {
@@ -74,12 +77,9 @@ pub fn spawn_evdev_hotkey_thread(timer: SharedTimer, keys: Arc<GlobalHotkeys>) {
             return;
         }
 
-        // Set up the polling file descriptors
         let mut poll_fds: Vec<PollFd> = devices
             .iter()
             .map(|d| {
-                // SAFETY: The device lives for the duration of the thread,
-                // so the file descriptor is valid to borrow.
                 let raw_fd = d.as_raw_fd();
                 let borrowed_fd = unsafe { BorrowedFd::borrow_raw(raw_fd) };
                 PollFd::new(borrowed_fd, PollFlags::POLLIN)
@@ -87,9 +87,10 @@ pub fn spawn_evdev_hotkey_thread(timer: SharedTimer, keys: Arc<GlobalHotkeys>) {
             .collect();
 
         loop {
-            // The thread is suspended by the kernel until an event occurs on any monitored device.
             match poll(&mut poll_fds, nix::poll::PollTimeout::NONE) {
                 Ok(_) => {
+                    let mut did_update = false;
+
                     for (i, device) in devices.iter_mut().enumerate() {
                         if let Some(revents) = poll_fds[i].revents() {
                             if revents.contains(PollFlags::POLLIN) {
@@ -103,8 +104,7 @@ pub fn spawn_evdev_hotkey_thread(timer: SharedTimer, keys: Arc<GlobalHotkeys>) {
 
                                         let pressed_code = event.code();
 
-                                        // Handle Rebind/Listen logic
-                                        let mut listen_lock = listening_clone.write().unwrap();
+                                        let mut listen_lock = keys.listening_for_action.write();
                                         if let Some(action) = listen_lock.take() {
                                             match action.as_str() {
                                                 "split" => keys
@@ -124,11 +124,11 @@ pub fn spawn_evdev_hotkey_thread(timer: SharedTimer, keys: Arc<GlobalHotkeys>) {
                                                 }
                                                 _ => {}
                                             }
+                                            did_update = true;
                                             continue;
                                         }
                                         drop(listen_lock);
 
-                                        // Execute timer actions
                                         if pressed_code == keys.split.load(Ordering::Relaxed) {
                                             let mut t = timer.write();
                                             if t.current_phase() == TimerPhase::NotRunning {
@@ -136,12 +136,15 @@ pub fn spawn_evdev_hotkey_thread(timer: SharedTimer, keys: Arc<GlobalHotkeys>) {
                                             } else {
                                                 t.split();
                                             }
+                                            did_update = true;
                                         } else if pressed_code == keys.skip.load(Ordering::Relaxed)
                                         {
                                             timer.write().skip_split();
+                                            did_update = true;
                                         } else if pressed_code == keys.reset.load(Ordering::Relaxed)
                                         {
                                             timer.write().reset(true);
+                                            did_update = true;
                                         } else if pressed_code == keys.pause.load(Ordering::Relaxed)
                                         {
                                             let mut t = timer.write();
@@ -150,17 +153,27 @@ pub fn spawn_evdev_hotkey_thread(timer: SharedTimer, keys: Arc<GlobalHotkeys>) {
                                                 TimerPhase::Paused => t.resume(),
                                                 _ => {}
                                             }
+                                            did_update = true;
                                         } else if pressed_code == keys.undo.load(Ordering::Relaxed)
                                         {
                                             timer.write().undo_split();
+                                            did_update = true;
                                         }
                                     }
                                 }
                             }
                         }
                     }
+
+                    if did_update {
+                        println!("Did Update");
+                        if let Some(ctx) = keys.egui_ctx.read().as_ref() {
+                            println!("Drawing");
+                            ctx.request_repaint();
+                        }
+                    }
                 }
-                Err(nix::errno::Errno::EINTR) => continue, // Ignore signal interruptions
+                Err(nix::errno::Errno::EINTR) => continue,
                 Err(e) => {
                     eprintln!("Poll error: {e}");
                     std::thread::sleep(std::time::Duration::from_secs(1));
