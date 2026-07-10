@@ -31,8 +31,6 @@ fn main() -> eframe::Result<()> {
         "Speedtimer",
         native_options,
         Box::new(move |cc| {
-            // 1. Setup the 60 FPS frame-pacer thread
-            // 2. Build and return the app instance using flat Arc values
             Ok(Box::new(app::LiveSplitApp::new(
                 cc,
                 timer_clone,
