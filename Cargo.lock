@@ -3,6 +3,23 @@
 version = 4
 
 [[package]]
+name = "LinTimer"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "eframe",
+ "egui",
+ "egui_plot",
+ "evdev 0.13.2",
+ "livesplit-core",
+ "nix 0.31.3",
+ "parking_lot",
+ "rfd",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ab_glyph"
 version = "0.2.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3360,23 +3377,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 1.0.109",
-]
-
-[[package]]
-name = "speedtimer"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "eframe",
- "egui",
- "egui_plot",
- "evdev 0.13.2",
- "livesplit-core",
- "nix 0.31.3",
- "parking_lot",
- "rfd",
- "serde",
- "serde_json",
 ]
 
 [[package]]
