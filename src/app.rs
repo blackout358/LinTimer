@@ -20,7 +20,10 @@ fn build_layout() -> Layout {
     let mut layout = Layout::new();
     layout.push(livesplit_core::component::title::Component::new());
     layout.push(livesplit_core::component::splits::Component::new());
-    layout.push(livesplit_core::component::timer::Component::new());
+    // layout.push(livesplit_core::component::timer::Component::new());
+    layout.push(Box::new(
+        livesplit_core::component::detailed_timer::Component::new(),
+    ));
     layout.push(livesplit_core::component::previous_segment::Component::new());
     layout.push(livesplit_core::component::sum_of_best::Component::new());
     layout.push(livesplit_core::component::possible_time_save::Component::new());
@@ -574,8 +577,9 @@ impl eframe::App for LiveSplitApp {
                     let mut bottom_height = 0.0;
                     for comp in &bottom_components {
                         bottom_height += match comp {
-                            ComponentState::Timer(_) => 72.0,
-                            ComponentState::KeyValue(_) => 22.0,
+                            ComponentState::DetailedTimer(_) => 72.0,
+                            // ComponentState::Timer(_) => 72.0,
+                            ComponentState::KeyValue(_) => 28.0,
                             ComponentState::Separator(_) => 8.0,
                             _ => 22.0,
                         };
@@ -609,18 +613,10 @@ impl eframe::App for LiveSplitApp {
                 });
         });
 
-        // FIX: Request a new frame sequentially if the timer is ticking.
-        // Reading the lock quickly here keeps the user interface responsive.
         let current_phase = self.timer.read().current_phase();
-        // println!("Phase {:?}", current_phase);
         if current_phase == TimerPhase::Running {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(52)); // ~30 FPS
         }
-        // If the state changed since last frame, repaint immediately
-        // else if current_phase != self.last_phase {
-        //     self.last_phase = current_phase;
-        //     ui.ctx().request_repaint();
-        // }
     }
 }

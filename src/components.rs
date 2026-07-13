@@ -1,11 +1,3 @@
-//! Turns a `livesplit_core::layout::ComponentState` into egui widgets.
-//!
-//! NOTE: "Previous Segment", "Sum of Best", and "Possible Time Save" are not
-//! separate enum variants in livesplit-core -- they're all represented as
-//! `ComponentState::KeyValue`, same as this file's `KeyValue` arm below. So as
-//! long as those components are present in the `Layout` you built (see
-//! `app.rs`), they render automatically here with zero extra code.
-
 use eframe::egui::{self, Color32, RichText};
 use livesplit_core::layout::ComponentState;
 
@@ -88,6 +80,53 @@ pub fn render_component(
                             .size(46.0)
                             .strong()
                             .color(color),
+                    );
+                });
+            });
+        }
+        ComponentState::DetailedTimer(state) => {
+            // 1. Render the main run timer
+            //
+            let color = semantic_color(state.timer.semantic_color);
+            let time = &state.timer.time;
+            let fraction = &state.timer.fraction;
+
+            let seg_time = &state.segment_timer.time;
+            let seg_frac = &state.segment_timer.fraction;
+            // ui.label(RichText::new(time).size(46.0).monospace());
+            ui.horizontal(|ui| {
+                ui.set_height(52.0);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(fraction).monospace().size(24.0).color(color));
+
+                    ui.label(
+                        RichText::new(time)
+                            .monospace()
+                            .size(46.0)
+                            .strong()
+                            .color(color),
+                    );
+                });
+            });
+
+            ui.horizontal(|ui| {
+                ui.set_height(32.0);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(seg_frac)
+                            .monospace()
+                            .size(14.0)
+                            .color(Color32::GRAY),
+                    );
+
+                    ui.label(
+                        RichText::new(seg_time)
+                            .monospace()
+                            .size(28.0)
+                            .strong()
+                            .color(Color32::GRAY),
                     );
                 });
             });
@@ -197,11 +236,6 @@ pub fn render_component(
                         });
                     });
 
-                    // Auto-scroll: keep the active split visible as the run
-                    // progresses through a long splits list.
-                    // if split.is_current_split {
-                    //     row.response.scroll_to_me(Some(egui::Align::Center));
-                    // }
                     if split.is_current_split && *should_scroll {
                         row.response.scroll_to_me(Some(egui::Align::Center));
                         *should_scroll = false

@@ -1,8 +1,3 @@
-//! Global (works-even-when-unfocused) hotkeys via raw evdev devices.
-//!
-//! Runs on a background thread so it keeps working while the egui window
-//! doesn't have input focus, which is the whole point for a speedrun timer.
-
 use eframe::egui::Context;
 use evdev::{Device, EventType, KeyCode};
 use livesplit_core::TimerPhase;
@@ -21,10 +16,7 @@ pub struct GlobalHotkeys {
     pub reset: AtomicU16,
     pub pause: AtomicU16,
     pub undo: AtomicU16,
-    /// When `Some(action)`, the next raw keypress on any device is bound to
-    /// that action instead of being treated as a hotkey trigger.
     pub listening_for_action: RwLock<Option<String>>,
-    /// Handle to the egui context to force immediate repaints on input.
     pub egui_ctx: RwLock<Option<Context>>,
 }
 
