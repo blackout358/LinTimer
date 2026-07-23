@@ -27,7 +27,6 @@ fn main() -> eframe::Result<()> {
     let global_keys = hotkeys::GlobalHotkeys::new();
     hotkeys::spawn_evdev_hotkey_thread(shared_timer.clone(), global_keys.clone());
 
-    // Clone references explicitly for the background thread and the app closure
     let timer_clone = shared_timer.clone();
 
     eframe::run_native(
