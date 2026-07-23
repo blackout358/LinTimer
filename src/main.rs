@@ -28,7 +28,7 @@ fn main() -> eframe::Result<()> {
     let timer_clone = shared_timer.clone();
 
     eframe::run_native(
-        "Speedtimer",
+        "LinTimer",
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(app::LiveSplitApp::new(
