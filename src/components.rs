@@ -22,11 +22,7 @@ pub fn render_component(
             ui.vertical_centered(|ui| {
                 ui.add_space(4.0);
 
-                // This horizontal layout handles the "Line 1" row containing the Title and Attempts
                 ui.horizontal(|ui| {
-                    // Invisible spacer to help keep the title centred
-                    // ui.add_sized([40.0, 1.0], egui::Label::new(""));
-
                     ui.with_layout(
                         egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                         |ui| {
@@ -39,10 +35,9 @@ pub fn render_component(
                         },
                     );
 
-                    // Push the attempt count to the far right of the first line
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("{}", state.attempts.unwrap()))
+                            RichText::new(format!("{}", state.attempts.unwrap_or(0)))
                                 .size(12.0)
                                 .color(Color32::from_gray(140)),
                         );
@@ -84,16 +79,15 @@ pub fn render_component(
                 });
             });
         }
+
         ComponentState::DetailedTimer(state) => {
-            // 1. Render the main run timer
-            //
             let color = semantic_color(state.timer.semantic_color);
             let time = &state.timer.time;
             let fraction = &state.timer.fraction;
 
             let seg_time = &state.segment_timer.time;
             let seg_frac = &state.segment_timer.fraction;
-            // ui.label(RichText::new(time).size(46.0).monospace());
+
             ui.horizontal(|ui| {
                 ui.set_height(52.0);
 
@@ -132,7 +126,6 @@ pub fn render_component(
             });
         }
 
-        // Covers Previous Segment / Sum of Best / Possible Time Save too.
         ComponentState::KeyValue(state) => {
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
@@ -152,8 +145,6 @@ pub fn render_component(
 
         ComponentState::Splits(state) => {
             let total_w = ui.available_width();
-            // Scale the data columns with the window instead of a fixed
-            // pixel width, so narrow/wide windows both look reasonable.
             let num_cols = state
                 .column_labels
                 .as_ref()
@@ -238,7 +229,7 @@ pub fn render_component(
 
                     if split.is_current_split && *should_scroll {
                         row.response.scroll_to_me(Some(egui::Align::Center));
-                        *should_scroll = false
+                        *should_scroll = false;
                     }
                 }
             });
