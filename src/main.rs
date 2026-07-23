@@ -11,8 +11,11 @@ mod storage;
 mod theme;
 
 fn main() -> eframe::Result<()> {
+    let icon = load_icon();
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([330.0, 550.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([330.0, 550.0])
+            .with_icon(icon),
         ..Default::default()
     };
 
@@ -38,4 +41,16 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     )
+}
+
+fn load_icon() -> egui::IconData {
+    let image = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .expect("Failed to parse icon bytes")
+        .into_rgba8();
+    let (width, height) = image.dimensions();
+    egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    }
 }
