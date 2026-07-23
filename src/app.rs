@@ -20,7 +20,6 @@ fn build_layout() -> Layout {
     let mut layout = Layout::new();
     layout.push(livesplit_core::component::title::Component::new());
     layout.push(livesplit_core::component::splits::Component::new());
-    // layout.push(livesplit_core::component::timer::Component::new());
     layout.push(Box::new(
         livesplit_core::component::detailed_timer::Component::new(),
     ));
@@ -61,6 +60,10 @@ pub struct LiveSplitApp {
 
     last_current_split: Option<usize>,
     should_scroll: bool,
+
+    has_unsaved_changes: bool,
+    show_exit_dialog: bool,
+    allowed_to_close: bool,
 }
 
 impl LiveSplitApp {
@@ -81,7 +84,6 @@ impl LiveSplitApp {
                         if path.exists() {
                             if let Ok(data) = std::fs::read(path) {
                                 if let Ok(parsed) = parse_lss(&data, None) {
-                                    // Fixed: parking_lot write doesn't wrap in an Ok Result enum
                                     let mut t = timer.write();
                                     *t = livesplit_core::Timer::new(parsed.run).unwrap();
                                     current_path = Some(path.clone());
@@ -108,7 +110,6 @@ impl LiveSplitApp {
 
         cc.egui_ctx.set_pixels_per_point(cfg.ui_scale);
 
-        // Fixed: parking_lot locks directly, no .unwrap() step required
         let initial_phase = timer.read().current_phase();
         let timing_method = match cfg.timing_method {
             1 => TimingMethod::GameTime,
@@ -142,6 +143,9 @@ impl LiveSplitApp {
             listening_action_name: None,
             last_current_split: None,
             should_scroll: true,
+            has_unsaved_changes: false,
+            show_exit_dialog: false,
+            allowed_to_close: false,
         }
     }
 
@@ -174,35 +178,44 @@ impl LiveSplitApp {
     }
 
     fn check_auto_save(&mut self) {
-        // Fixed: matching direct value, no Ok unwrapping container matches
         let timer = self.timer.read();
         let current_phase = timer.current_phase();
-        if current_phase == TimerPhase::Ended && self.last_phase != TimerPhase::Ended {
-            let home_dir = std::env::var("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from("."));
-            let state_dir = home_dir.join(".local").join("state").join("speedtimer");
-            let _ = std::fs::create_dir_all(&state_dir);
 
-            let save_to_path = match &self.current_path {
-                Some(path) => {
-                    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-                    state_dir.join(format!("{}.bak", file_name))
-                }
-                None => state_dir.join("unsaved_run.lss.bak"),
-            };
+        if self.last_phase != current_phase {
+            if current_phase == TimerPhase::Ended || self.last_phase == TimerPhase::Running {
+                self.has_unsaved_changes = true;
+            }
 
-            match std::fs::File::create(&save_to_path) {
-                Ok(file) => {
-                    let writer = std::io::BufWriter::new(file);
-                    if livesplit_core::run::saver::livesplit::save_timer(&timer, IoWrite(writer))
-                        .is_err()
-                    {
-                        self.status_message = Some("Auto-save failed".to_string());
+            if current_phase == TimerPhase::Ended {
+                let home_dir = std::env::var("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("."));
+                let state_dir = home_dir.join(".local").join("state").join("speedtimer");
+                let _ = std::fs::create_dir_all(&state_dir);
+
+                let save_to_path = match &self.current_path {
+                    Some(path) => {
+                        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+                        state_dir.join(format!("{}.bak", file_name))
                     }
-                }
-                Err(e) => {
-                    self.status_message = Some(format!("Auto-save failed: {e}"));
+                    None => state_dir.join("unsaved_run.lss.bak"),
+                };
+
+                match std::fs::File::create(&save_to_path) {
+                    Ok(file) => {
+                        let writer = std::io::BufWriter::new(file);
+                        if livesplit_core::run::saver::livesplit::save_timer(
+                            &timer,
+                            IoWrite(writer),
+                        )
+                        .is_err()
+                        {
+                            self.status_message = Some("Auto-save failed".to_string());
+                        }
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!("Auto-save failed: {e}"));
+                    }
                 }
             }
         }
@@ -217,11 +230,11 @@ impl LiveSplitApp {
             match std::fs::read(&path) {
                 Ok(data) => match parse_lss(&data, None) {
                     Ok(parsed) => {
-                        // Fixed: direct assignment without Results
                         let mut timer = self.timer.write();
                         *timer = livesplit_core::Timer::new(parsed.run).unwrap();
                         self.current_path = Some(path);
                         self.status_message = None;
+                        self.has_unsaved_changes = false;
                         self.force_save_state();
                     }
                     Err(e) => {
@@ -234,6 +247,30 @@ impl LiveSplitApp {
     }
 
     fn handle_save(&mut self) {
+        if let Some(path) = self.current_path.clone() {
+            let timer = self.timer.read();
+            match std::fs::File::create(&path) {
+                Ok(file) => {
+                    let writer = std::io::BufWriter::new(file);
+                    if livesplit_core::run::saver::livesplit::save_timer(&timer, IoWrite(writer))
+                        .is_err()
+                    {
+                        self.status_message = Some("Save failed".to_string());
+                    } else {
+                        self.status_message = None;
+                        self.has_unsaved_changes = false;
+                        drop(timer);
+                        self.force_save_state();
+                    }
+                }
+                Err(e) => self.status_message = Some(format!("Save failed: {e}")),
+            }
+        } else {
+            self.handle_save_as();
+        }
+    }
+
+    fn handle_save_as(&mut self) {
         let default_path = self
             .current_path
             .clone()
@@ -243,7 +280,6 @@ impl LiveSplitApp {
             .set_file_name(default_path.to_string_lossy().as_ref())
             .save_file()
         {
-            // Fixed: extracted timer value cleanly without Result layout wrapper match
             let timer = self.timer.read();
             match std::fs::File::create(&path) {
                 Ok(file) => {
@@ -255,7 +291,8 @@ impl LiveSplitApp {
                     } else {
                         self.current_path = Some(path);
                         self.status_message = None;
-                        drop(timer); // explicitly clear layout reads before disk write tasks
+                        self.has_unsaved_changes = false;
+                        drop(timer);
                         self.force_save_state();
                     }
                 }
@@ -263,6 +300,7 @@ impl LiveSplitApp {
             }
         }
     }
+
     fn draw_rebind_button(&mut self, ui: &mut egui::Ui, action_id: &str, current_code: u16) {
         let is_listening = self.listening_action_name.as_deref() == Some(action_id);
 
@@ -290,8 +328,12 @@ impl LiveSplitApp {
                     self.handle_load();
                     ui.close();
                 }
-                if ui.button("Save Splits...").clicked() {
+                if ui.button("Save Splits").clicked() {
                     self.handle_save();
+                    ui.close();
+                }
+                if ui.button("Save Splits As...").clicked() {
+                    self.handle_save_as();
                     ui.close();
                 }
                 ui.separator();
@@ -301,6 +343,7 @@ impl LiveSplitApp {
                     new_run.push_segment(Segment::new(""));
                     *t = livesplit_core::Timer::new(new_run).unwrap();
                     self.current_path = None;
+                    self.has_unsaved_changes = false;
                     drop(t);
                     self.force_save_state();
                     ui.close();
@@ -430,11 +473,13 @@ impl LiveSplitApp {
             let mut game = run.game_name().to_string();
             if ui.text_edit_singleline(&mut game).changed() {
                 run.set_game_name(game.as_str());
+                self.has_unsaved_changes = true;
             }
             ui.label("Category:");
             let mut cat = run.category_name().to_string();
             if ui.text_edit_singleline(&mut cat).changed() {
                 run.set_category_name(cat.as_str());
+                self.has_unsaved_changes = true;
             }
         });
 
@@ -445,6 +490,7 @@ impl LiveSplitApp {
                 let mut name = run.segment(idx).name().to_string();
                 if ui.text_edit_singleline(&mut name).changed() {
                     run.segment_mut(idx).set_name(name.as_str());
+                    self.has_unsaved_changes = true;
                 }
                 if ui.button("🗑").clicked() {
                     let mut items: Vec<Segment> = run.segments().iter().cloned().collect();
@@ -460,6 +506,7 @@ impl LiveSplitApp {
                         new_run.push_segment(s);
                     }
                     run = new_run;
+                    self.has_unsaved_changes = true;
                 }
             });
         }
@@ -469,21 +516,16 @@ impl LiveSplitApp {
             if ui.button("+ Add Segment").clicked() {
                 run.push_segment(Segment::new(self.new_segment_name.as_str()));
                 self.new_segment_name.clear();
+                self.has_unsaved_changes = true;
             }
         });
 
         let _ = self.timer.write().set_run(run);
     }
-}
 
-impl eframe::App for LiveSplitApp {
-    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
-        self.force_save_state();
-    }
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn render_ui(&mut self, ui: &mut egui::Ui) {
         self.check_auto_save();
 
-        // Fixed: Removed .expect() and .unwrap() lock primitives across execution paths
         let mut timer_lock = self.timer.write();
         timer_lock.set_current_timing_method(self.timing_method);
         let _ = timer_lock.set_current_comparison(self.current_comparison.as_str());
@@ -510,7 +552,7 @@ impl eframe::App for LiveSplitApp {
             self.should_scroll = true;
         }
 
-        egui::Panel::top("menu_bar").show(ui, |ui| {
+        egui::Panel::top("menu_bar").show_inside(ui, |ui| {
             ui.add_space(2.0);
             self.draw_menu_bar(ui);
             ui.add_space(2.0);
@@ -521,7 +563,7 @@ impl eframe::App for LiveSplitApp {
                 .resizable(true)
                 .default_size(240.0)
                 .min_size(100.0)
-                .show(ui, |ui| {
+                .show_inside(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         self.draw_editor(ui, &comparisons);
                     });
@@ -560,25 +602,22 @@ impl eframe::App for LiveSplitApp {
             odd: self.odd_row_color,
         };
 
-        egui::CentralPanel::default().show(ui, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             egui::Frame::new()
                 .fill(Color32::from_gray(20))
                 .corner_radius(6.0)
                 .inner_margin(6.0)
                 .show(ui, |ui| {
-                    // ---------- Title ----------
                     for comp in &top_components {
                         render_component(ui, comp, &rows, &mut self.should_scroll);
                     }
 
                     ui.add_space(4.0);
 
-                    // ---------- Bottom widgets ----------
                     let mut bottom_height = 0.0;
                     for comp in &bottom_components {
                         bottom_height += match comp {
                             ComponentState::DetailedTimer(_) => 72.0,
-                            // ComponentState::Timer(_) => 72.0,
                             ComponentState::KeyValue(_) => 28.0,
                             ComponentState::Separator(_) => 8.0,
                             _ => 22.0,
@@ -588,7 +627,6 @@ impl eframe::App for LiveSplitApp {
                     let available = ui.available_height();
                     let split_height = (available - bottom_height).max(100.0);
 
-                    // ---------- Splits ----------
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), split_height),
                         egui::Layout::top_down(egui::Align::Min),
@@ -606,7 +644,6 @@ impl eframe::App for LiveSplitApp {
 
                     ui.add_space(6.0);
 
-                    // ---------- Timer / Stats ----------
                     for comp in &bottom_components {
                         render_component(ui, comp, &rows, &mut self.should_scroll);
                     }
@@ -616,7 +653,54 @@ impl eframe::App for LiveSplitApp {
         let current_phase = self.timer.read().current_phase();
         if current_phase == TimerPhase::Running {
             ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(52)); // ~30 FPS
+                .request_repaint_after(std::time::Duration::from_millis(52));
+        }
+    }
+}
+
+impl eframe::App for LiveSplitApp {
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        self.force_save_state();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.has_unsaved_changes && !self.allowed_to_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.show_exit_dialog = true;
+            }
+        }
+
+        self.render_ui(ui);
+
+        if self.show_exit_dialog {
+            egui::Modal::new(egui::Id::new("exit_dialog")).show(&ctx, |ui| {
+                ui.heading("Save Changes?");
+                ui.add_space(8.0);
+                ui.label("This run has unsaved changes. Do you want to save before exiting?");
+                ui.add_space(12.0);
+
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        self.handle_save();
+                        if !self.has_unsaved_changes {
+                            self.allowed_to_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+
+                    if ui.button("Don't Save").clicked() {
+                        self.allowed_to_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+
+                    if ui.button("Cancel").clicked() {
+                        self.show_exit_dialog = false;
+                    }
+                });
+            });
         }
     }
 }
