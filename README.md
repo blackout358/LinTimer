@@ -50,6 +50,7 @@ UI by clicking an action and pressing your desired key.
 
 ## License
 
-GPL-3.0
+Copyright (C) 2026 Bence
+Licensed under the GPL-3.0. See LICENSE for details.
 
 Not associated with the official LiveSplit team.
